@@ -47,6 +47,9 @@ private:
     void refreshTasks();
     void refreshNodes();
     void refreshBindings();
+    void loadPorts(const QJsonObject& node);
+    void editDefault(bool clear);
+    QJsonObject selectedPort() const;
     void refreshVariables();
     void refreshRun();
     void refreshLog();
@@ -70,11 +73,13 @@ private:
     void initializeTask();
     void releaseTask();
     void createNode();
+    void createNodeOfType(const QString& key);
     void removeNode();
     void renameNode();
     void initializeNode();
     void releaseNode();
     void bindNode();
+    void configureNode();
     void unbindNode();
     void createVariable(const QString& scope);
     void editVariable();
@@ -98,6 +103,11 @@ private:
     QLabel* nodeState_ = nullptr;
     QLabel* nodeTask_ = nullptr;
     QTableWidget* bindingTable_ = nullptr;
+    QComboBox* portGroup_ = nullptr;
+    QLabel* portWarning_ = nullptr;
+    QWidget* defaultActions_ = nullptr;
+    QJsonObject portNode_;
+    int portSerial_ = 0;
     QLabel* projectIdLabel_ = nullptr;
     QLabel* projectNameLabel_ = nullptr;
     QLabel* projectPathLabel_ = nullptr;
@@ -132,6 +142,8 @@ private:
     QString nodeId_;
     QString runId_;
     QStringList typeKeys_;
+    QTreeWidget* toolbox_ = nullptr;
+    QHash<QString, QJsonObject> tools_;
     bool busy_ = false;
     int refreshSerial_ = 0;
 };

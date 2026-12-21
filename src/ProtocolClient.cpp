@@ -14,6 +14,13 @@ ProtocolClient::ProtocolClient(QObject* parent)
     });
 }
 
+ProtocolClient::~ProtocolClient()
+{
+    // Socket teardown must not invoke callbacks on partially destroyed objects.
+    socket_.disconnect(this);
+    socket_.abort();
+}
+
 void ProtocolClient::connectToService(const QString& host, quint16 port)
 {
     buffer_.clear();

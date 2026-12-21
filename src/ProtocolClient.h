@@ -11,6 +11,7 @@ class ProtocolClient : public QObject {
 
 public:
     explicit ProtocolClient(QObject* parent = nullptr);
+    ~ProtocolClient() override;
 
     void connectToService(const QString& host, quint16 port);
     void disconnectFromService();
