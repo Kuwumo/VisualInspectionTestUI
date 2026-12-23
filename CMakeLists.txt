@@ -24,3 +24,13 @@ target_compile_options(VisualInspectionTestUI PRIVATE "$<$<CXX_COMPILER_ID:MSVC>
 set_target_properties(VisualInspectionTestUI PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin/$<CONFIG>"
 )
+
+if(WIN32)
+    add_custom_command(TARGET VisualInspectionTestUI POST_BUILD
+        COMMAND Qt6::windeployqt
+            "$<IF:$<CONFIG:Debug>,--debug,--release>"
+            "$<TARGET_FILE:VisualInspectionTestUI>"
+        COMMENT "Deploying Qt runtime and plugins"
+        VERBATIM
+    )
+endif()

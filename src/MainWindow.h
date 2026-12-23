@@ -43,10 +43,12 @@ private:
     void setBusyUi(bool busy);
     void refreshAll();
     void refreshProjects();
-    void refreshCurrentProject();
+    void refreshCurrentProject(bool reloadTasks = true);
     void refreshTasks();
     void refreshNodes();
     void refreshBindings();
+    void refreshOutputs(const QJsonArray& ports, int serial);
+    QString outputLabel(const QJsonObject& variable) const;
     void loadPorts(const QJsonObject& node);
     void editDefault(bool clear);
     QJsonObject selectedPort() const;
@@ -82,8 +84,7 @@ private:
     void configureNode();
     void unbindNode();
     void createVariable(const QString& scope);
-    void editVariable();
-    void removeVariable();
+    void changeVariable(const QString& command);
     void startRun(const QString& scope, const QString& mode);
     void stopRun();
     void applyLog();
@@ -107,6 +108,7 @@ private:
     QLabel* portWarning_ = nullptr;
     QWidget* defaultActions_ = nullptr;
     QJsonObject portNode_;
+    QJsonArray taskNodes_;
     int portSerial_ = 0;
     QLabel* projectIdLabel_ = nullptr;
     QLabel* projectNameLabel_ = nullptr;
@@ -146,4 +148,5 @@ private:
     QHash<QString, QJsonObject> tools_;
     bool busy_ = false;
     int refreshSerial_ = 0;
+    int variableSerial_ = 0;
 };

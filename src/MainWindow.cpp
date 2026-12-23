@@ -18,6 +18,7 @@
 #include <QMenuBar>
 #include <QMessageBox>
 #include <QPlainTextEdit>
+#include <QPointer>
 #include <QPushButton>
 #include <QSpinBox>
 #include <QSignalBlocker>
@@ -97,6 +98,13 @@ void MainWindow::buildUi()
     nodeMenu->addAction(QStringLiteral("删除节点"), this, &MainWindow::removeNode);
 
     auto* runMenu = menuBar()->addMenu(QStringLiteral("执行"));
+    runMenu->addAction("执行当前任务", this, [this] {
+        if (busy_ || taskId_.isEmpty()) {
+            statusBar()->showMessage(busy_ ? "请等待当前执行结束" : "请先选择任务", 3000);
+            return;
+        }
+        startRun("task", "once");
+    });
     runMenu->addAction(QStringLiteral("执行一次"), this, [this] { startRun(QStringLiteral("project"), QStringLiteral("once")); });
     runMenu->addAction(QStringLiteral("循环执行"), this, [this] { startRun(QStringLiteral("project"), QStringLiteral("loop")); });
     runMenu->addAction(QStringLiteral("停止执行"), this, &MainWindow::stopRun);
@@ -158,7 +166,9 @@ void MainWindow::buildUi()
     nodeActions->addWidget(releaseNodeButton);
     nodeActions->addWidget(nodeRunButton_);
     nodeActions->addStretch();
-    bindingTable_ = makeTable({"槽位", "名称", "类型", "当前值", "来源 / 绑定"});
+    bindingTable_ = makeTable({"槽位", "名称", "类型", "当前值", "来源 / 绑定", "初始值"});
+    bindingTable_->horizontalHeader()->moveSection(5, 3);
+    bindingTable_->setColumnHidden(5, true);
     bindingTable_->setColumnWidth(0, 52);
     bindingTable_->setColumnWidth(1, 110);
     bindingTable_->setColumnWidth(2, 78);
@@ -208,16 +218,29 @@ void MainWindow::buildUi()
     projectForm->addRow(QStringLiteral("名称"), projectNameLabel_);
     projectForm->addRow(QStringLiteral("路径"), projectPathLabel_);
     projectForm->addRow(QStringLiteral("修改"), projectDirtyLabel_);
-    projectVarTable_ = makeTable({QStringLiteral("名称"), QStringLiteral("类型"), QStringLiteral("值")});
-    taskVarTable_ = makeTable({QStringLiteral("名称"), QStringLiteral("类型"), QStringLiteral("值")});
+    const QStringList headers{"名称", "类型", "初始值", "当前值", "来源"};
+    projectVarTable_ = makeTable(headers);
+    taskVarTable_ = makeTable(headers);
+    for (auto* table : {projectVarTable_, taskVarTable_}) {
+        table->horizontalHeader()->setDefaultSectionSize(88);
+        connect(table, &QTableWidget::itemSelectionChanged, this, [this, table] {
+            if (!table->selectedItems().isEmpty())
+                (table == projectVarTable_ ? taskVarTable_ : projectVarTable_)->clearSelection();
+        });
+    }
     auto* varActions = new QHBoxLayout;
     auto* addProjectVar = new QPushButton(QStringLiteral("新建工程变量"));
     auto* addTaskVar = new QPushButton(QStringLiteral("新建任务变量"));
-    auto* editVar = new QPushButton(QStringLiteral("修改变量"));
+    auto* editInitial = new QPushButton("修改初始值");
+    auto* editVar = new QPushButton("修改当前值");
+    auto* resetVar = new QPushButton("重置当前值");
     auto* removeVar = new QPushButton(QStringLiteral("删除变量"));
     varActions->addWidget(addProjectVar);
     varActions->addWidget(addTaskVar);
-    varActions->addWidget(editVar);
+    auto* valueActions = new QHBoxLayout;
+    valueActions->addWidget(editInitial);
+    valueActions->addWidget(editVar);
+    valueActions->addWidget(resetVar);
     varActions->addWidget(removeVar);
     inspectLayout->addWidget(new QLabel(QStringLiteral("当前工程")));
     inspectLayout->addLayout(projectForm);
@@ -226,6 +249,7 @@ void MainWindow::buildUi()
     inspectLayout->addWidget(new QLabel(QStringLiteral("任务变量")));
     inspectLayout->addWidget(taskVarTable_);
     inspectLayout->addLayout(varActions);
+    inspectLayout->addLayout(valueActions);
 
     auto* sidebar = new QSplitter(Qt::Vertical);
     sidebar->addWidget(tree_);
@@ -343,15 +367,17 @@ void MainWindow::buildUi()
     statusBar()->addPermanentWidget(statusVersion_);
 
     editButtons_ = {edit, clear, addTool, configButton, initNodeButton, releaseNodeButton, bindButton, unbindButton,
-                    addProjectVar, addTaskVar, editVar, removeVar};
+                    addProjectVar, addTaskVar, editInitial, editVar, resetVar, removeVar};
     connect(initNodeButton, &QPushButton::clicked, this, &MainWindow::initializeNode);
     connect(releaseNodeButton, &QPushButton::clicked, this, &MainWindow::releaseNode);
     connect(bindButton, &QPushButton::clicked, this, &MainWindow::bindNode);
     connect(unbindButton, &QPushButton::clicked, this, &MainWindow::unbindNode);
     connect(addProjectVar, &QPushButton::clicked, this, [this] { createVariable(QStringLiteral("project")); });
     connect(addTaskVar, &QPushButton::clicked, this, [this] { createVariable(QStringLiteral("task")); });
-    connect(editVar, &QPushButton::clicked, this, &MainWindow::editVariable);
-    connect(removeVar, &QPushButton::clicked, this, &MainWindow::removeVariable);
+    connect(editInitial, &QPushButton::clicked, this, [this] { changeVariable("variable.setInitialValue"); });
+    connect(editVar, &QPushButton::clicked, this, [this] { changeVariable("variable.setValue"); });
+    connect(resetVar, &QPushButton::clicked, this, [this] { changeVariable("variable.reset"); });
+    connect(removeVar, &QPushButton::clicked, this, [this] { changeVariable("variable.remove"); });
     connect(applyLogButton, &QPushButton::clicked, this, &MainWindow::applyLog);
     connect(reloadLogButton, &QPushButton::clicked, this, &MainWindow::reloadLog);
     connect(writeButton, &QPushButton::clicked, this, &MainWindow::writeLog);
@@ -447,6 +473,9 @@ void MainWindow::setConnectedUi(bool connected)
         toolbox_->setHeaderLabel(QStringLiteral("工具箱 · 未连接"));
         typeKeys_.clear();
         tools_.clear();
+        ++variableSerial_;
+        projectVarTable_->setRowCount(0);
+        taskVarTable_->setRowCount(0);
         loadPorts({});
         setBusyUi(false);
     }
@@ -558,9 +587,10 @@ void MainWindow::refreshProjects()
     });
 }
 
-void MainWindow::refreshCurrentProject()
+void MainWindow::refreshCurrentProject(bool reloadTasks)
 {
-    call(QStringLiteral("project.current"), {}, [this](const QJsonObject& reply) {
+    call("project.current", {}, [this, reloadTasks, serial = refreshSerial_](const QJsonObject& reply) {
+        if (serial != refreshSerial_) return;
         const QJsonValue projectValue = reply.value(QStringLiteral("result")).toObject().value(QStringLiteral("project"));
         if (projectValue.isNull()) {
             projectId_.clear();
@@ -586,8 +616,7 @@ void MainWindow::refreshCurrentProject()
         projectDirtyLabel_->setText(dirty.isNull() ? QStringLiteral("执行中")
                                                    : (dirty.toBool() ? QStringLiteral("未保存") : QStringLiteral("已保存")));
         statusProject_->setText(QStringLiteral("当前工程 %1").arg(projectId_));
-        refreshTasks();
-        refreshVariables();
+        if (reloadTasks) refreshTasks();
     });
 }
 
@@ -598,7 +627,9 @@ void MainWindow::refreshTasks()
     }
     QJsonObject params;
     params.insert(QStringLiteral("projectId"), projectId_);
-    call(QStringLiteral("task.list"), params, [this](const QJsonObject& reply) {
+    call("task.list", params, [this, params](const QJsonObject& reply) {
+        if (params.value("projectId") != projectId_) return;
+        const QSignalBlocker blocker(tree_);
         QTreeWidgetItem* projectItem = nullptr;
         for (int i = 0; i < tree_->topLevelItemCount(); ++i) {
             if (tree_->topLevelItem(i)->data(0, Qt::UserRole + 1).toString() == projectId_) {
@@ -619,13 +650,18 @@ void MainWindow::refreshTasks()
             const QString id = task.value(QStringLiteral("taskId")).toString();
             const QString mark = task.value(QStringLiteral("selected")).toBool() ? QStringLiteral("已选中")
                                                                                 : QStringLiteral("未选中");
-            auto* item = new QTreeWidgetItem(projectItem, {QStringLiteral("%1 · %2").arg(id, mark)});
+            const auto name = task.value("name").toString();
+            auto* item = new QTreeWidgetItem(projectItem, {QString("%1 · %2 · %3")
+                .arg(task.value("index").toInt() + 1).arg(name, mark)});
+            item->setToolTip(0, name + "\n" + id);
             item->setData(0, Qt::UserRole, QStringLiteral("task"));
             item->setData(0, Qt::UserRole + 1, id);
-            if (taskId_.isEmpty() || taskId_ == id) {
-                selected = item;
-                taskId_ = id;
-            }
+            if (taskId_ == id) selected = item;
+        }
+        if (!selected) {
+            selected = projectItem->child(0);
+            taskId_ = selected ? selected->data(0, Qt::UserRole + 1).toString() : QString();
+            nodeId_.clear();
         }
         projectItem->setExpanded(true);
         if (selected) {
@@ -660,12 +696,13 @@ void MainWindow::refreshNodes()
         if (!taskItem) {
             return;
         }
+        const QSignalBlocker blocker(tree_);
         while (taskItem->childCount() > 0) {
             delete taskItem->takeChild(0);
         }
-        const QJsonArray nodes = reply.value(QStringLiteral("result")).toObject().value(QStringLiteral("nodes")).toArray();
+        taskNodes_ = reply.value("result").toObject().value("nodes").toArray();
         QTreeWidgetItem* selected = nullptr;
-        for (const QJsonValue& value : nodes) {
+        for (const QJsonValue& value : taskNodes_) {
             const QJsonObject node = value.toObject();
             const QString id = node.value(QStringLiteral("nodeId")).toString();
             auto* item = new QTreeWidgetItem(taskItem, {QStringLiteral("%1 %2")
@@ -673,6 +710,7 @@ void MainWindow::refreshNodes()
                                                             .arg(node.value(QStringLiteral("name")).toString())});
             item->setData(0, Qt::UserRole, QStringLiteral("node"));
             item->setData(0, Qt::UserRole + 1, id);
+            item->setToolTip(0, id);
             if (nodeId_.isEmpty() || nodeId_ == id) {
                 selected = item;
                 nodeId_ = id;
@@ -716,6 +754,7 @@ void MainWindow::loadPorts(const QJsonObject& node)
     portWarning_->setVisible(!portWarning_->text().isEmpty());
     defaultActions_->hide();
     if (node.isEmpty()) {
+        taskNodes_ = {};
         bindingTable_->setRowCount(0);
         return;
     }
@@ -777,12 +816,64 @@ QJsonObject MainWindow::selectedPort() const
     return portGroup_->currentData().toJsonArray().at(row).toObject();
 }
 
+QString MainWindow::outputLabel(const QJsonObject& variable) const
+{
+    const int slot = variable.value("slot").toInt();
+    for (const auto& entry : taskNodes_) {
+        const auto node = entry.toObject();
+        if (node.value("nodeId") != variable.value("nodeId")) continue;
+        const auto tool = tools_.value(node.value("typeKey").toString());
+        for (const auto& output : tool.value("outputs").toArray()) {
+            const auto port = output.toObject();
+            if (port.value("slot").toInt() == slot)
+                return QString("%1 · %2").arg(slot).arg(port.value("name").toString());
+        }
+    }
+    return variable.value("name").toString();
+}
+
+void MainWindow::refreshOutputs(const QJsonArray& ports, int serial)
+{
+    // Public outputs exist independently of any explicit write target.
+    auto params = portNode_;
+    params.insert("scope", "node");
+    call("variable.list", params, [this, params, ports, serial](const QJsonObject& reply) {
+        if (serial != portSerial_ || busy_) return;
+        QHash<int, QString> ids;
+        for (const auto& entry : reply.value("result").toObject().value("variables").toArray()) {
+            const auto output = entry.toObject();
+            if (output.value("direction") == "output")
+                ids.insert(output.value("slot").toInt(), output.value("variableId").toString());
+        }
+        for (int row = 0; row < ports.size(); ++row) {
+            const auto id = ids.value(ports.at(row).toObject().value("slot").toInt());
+            if (id.isEmpty()) continue;
+            auto query = params;
+            query.insert("variableId", id);
+            call("variable.get", query, [this, row, serial, id](const QJsonObject& response) {
+                if (serial != portSerial_) return;
+                const auto output = response.value("result").toObject();
+                bindingTable_->item(row, 2)->setText(output.value("type").toString());
+                for (int col : {3, 5}) {
+                    const auto value = output.value(col == 3 ? "value" : "initialValue");
+                    if (value.isUndefined()) continue;
+                    auto* item = bindingTable_->item(row, col);
+                    const auto text = displayValue(value);
+                    item->setText(text.isEmpty() ? "\"\"" : text);
+                    item->setToolTip(QString("节点公开输出 #%1（只读）\n%2").arg(id, item->text()));
+                }
+            });
+        }
+    });
+}
+
 void MainWindow::refreshBindings()
 {
     const int serial = ++portSerial_;
     const auto ports = portGroup_->currentData().toJsonArray();
     const auto direction = portGroup_->currentData(Qt::UserRole+1).toString();
     const bool input = direction == "input";
+    bindingTable_->setColumnHidden(5, input);
     defaultActions_->setVisible(input);
     if (ports.isEmpty() || busy_) {
         bindingTable_->setRowCount(0);
@@ -800,11 +891,13 @@ void MainWindow::refreshBindings()
         bindingTable_->setItem(i, 2, new QTableWidgetItem(types.size() == 1 ? types.first() : "多类型"));
         bindingTable_->item(i, 2)->setToolTip(types.join(", "));
         bindingTable_->setItem(i, 3, new QTableWidgetItem("—"));
-        bindingTable_->setItem(i, 4, new QTableWidgetItem(input ? "未设置" : "未绑定"));
+        bindingTable_->setItem(i, 4, new QTableWidgetItem(input ? "未设置" : "节点自身"));
+        if (!input) bindingTable_->setItem(i, 5, new QTableWidgetItem("—"));
         if (port.contains("defaultValue"))
             bindingTable_->item(i, 1)->setToolTip("工具箱默认值 " + displayValue(port.value("defaultValue")));
     }
     bindingTable_->selectRow(selected >= 0 && selected < ports.size() ? selected : 0);
+    if (!input) refreshOutputs(ports, serial);
     call("node.bindings", portNode_, [this, serial, ports, direction, input](const QJsonObject& reply) {
         if (serial != portSerial_) return;
         QHash<int, QJsonObject> bindings;
@@ -816,7 +909,21 @@ void MainWindow::refreshBindings()
             const int number = ports.at(i).toObject().value("slot").toInt();
             auto variable = bindings.value(number);
             auto* source = bindingTable_->item(i, 4);
-            if (!variable.isEmpty()) {
+            source->setData(Qt::UserRole + 1, variable);
+            if (variable.value("scope") == "node") {
+                const auto nodeId = variable.value("nodeId").toString();
+                source->setText(QString("上游 %1 · #%2").arg(nodeId, variable.value("variableId").toString()));
+                source->setData(Qt::UserRole, source->text());
+                variable.insert("projectId", portNode_.value("projectId"));
+                call("variable.get", variable, [this, serial, i, nodeId](const QJsonObject& response) {
+                    if (serial != portSerial_) return;
+                    const auto output = response.value("result").toObject();
+                    auto* item = bindingTable_->item(i, 4);
+                    item->setText(QString("上游 %1 · %2").arg(nodeId, outputLabel(output)));
+                    item->setData(Qt::UserRole, item->text());
+                    item->setToolTip(item->text() + " (#" + output.value("variableId").toString() + ")");
+                });
+            } else if (!variable.isEmpty()) {
                 const bool task = variable.value("scope") == "task";
                 const auto id = variable.value("variableId").toString();
                 auto* table = task ? taskVarTable_ : projectVarTable_;
@@ -826,12 +933,12 @@ void MainWindow::refreshBindings()
                         target += " " + table->item(j, 0)->text();
                 source->setText(target);
                 source->setData(Qt::UserRole, target);
+                source->setToolTip(target);
             }
-            if (!input && variable.isEmpty()) continue;
-            auto params = input ? portNode_ : variable;
-            params.insert("projectId", projectId_);
-            if (input) params.insert("slot", number);
-            call(input ? "node.default.get" : "variable.get", params, [this, serial, i, input](const QJsonObject& r) {
+            if (!input) continue;
+            auto params = portNode_;
+            params.insert("slot", number);
+            call("node.default.get", params, [this, serial, i](const QJsonObject& r) {
                 if (serial != portSerial_) return;
                 const auto result = r.value("result").toObject();
                 auto* value = bindingTable_->item(i, 3);
@@ -843,15 +950,14 @@ void MainWindow::refreshBindings()
                     value->setToolTip(value->text());
                     bindingTable_->item(i, 2)->setText(result.value("type").toString());
                 }
-                if (!input) return;
                 const auto kind = result.value("source").toString();
                 const auto target = source->data(Qt::UserRole).toString();
                 if (kind != "variable") {
                     QString label = kind == "instance" ? "实例默认值" : kind == "toolbox" ? "工具箱默认值" : "未设置";
                     if (!target.isEmpty()) label += " · 已绑定 " + target;
                     source->setText(label);
+                    source->setToolTip(source->text());
                 }
-                source->setToolTip(source->text());
             });
         }
     });
@@ -859,52 +965,63 @@ void MainWindow::refreshBindings()
 
 void MainWindow::refreshVariables()
 {
-    if (projectId_.isEmpty()) {
-        return;
+    ++variableSerial_;
+    if (projectId_.isEmpty() || busy_) return;
+    refreshCurrentProject(false);
+    for (auto* table : {projectVarTable_, taskVarTable_}) {
+        const QString scope = table == projectVarTable_ ? "project" : "task";
+        const auto params = scopeParams(scope);
+        if (table->property("scope").toJsonObject() != params) {
+            table->setRowCount(0);
+            table->setProperty("scope", params);
+        }
+        if (scope == "task" && taskId_.isEmpty()) continue;
+        call("variable.list", params, [this, table, scope, serial = variableSerial_](const QJsonObject& reply) {
+            if (serial != variableSerial_ || busy_) return;
+            fillVariableTable(table, reply.value("result").toObject().value("variables").toArray(), scope);
+        });
     }
-    QJsonObject projectParams;
-    projectParams.insert(QStringLiteral("projectId"), projectId_);
-    projectParams.insert(QStringLiteral("scope"), QStringLiteral("project"));
-    call(QStringLiteral("variable.list"), projectParams, [this](const QJsonObject& reply) {
-        fillVariableTable(projectVarTable_,
-                          reply.value(QStringLiteral("result")).toObject().value(QStringLiteral("variables")).toArray(),
-                          QStringLiteral("project"));
-    });
-    if (taskId_.isEmpty()) {
-        taskVarTable_->setRowCount(0);
-        return;
-    }
-    QJsonObject taskParams;
-    taskParams.insert(QStringLiteral("projectId"), projectId_);
-    taskParams.insert(QStringLiteral("scope"), QStringLiteral("task"));
-    taskParams.insert(QStringLiteral("taskId"), taskId_);
-    call(QStringLiteral("variable.list"), taskParams, [this](const QJsonObject& reply) {
-        fillVariableTable(taskVarTable_,
-                          reply.value(QStringLiteral("result")).toObject().value(QStringLiteral("variables")).toArray(),
-                          QStringLiteral("task"));
-    });
 }
 
 void MainWindow::fillVariableTable(QTableWidget* table, const QJsonArray& variables, const QString& scope)
 {
+    const auto selected = table->selectedItems();
+    const auto previous = selected.isEmpty() ? QString() : selected.first()->data(Qt::UserRole).toString();
+    table->setRowCount(0);
     table->setRowCount(variables.size());
-    for (int i = 0; i < variables.size(); ++i) {
-        const QJsonObject variable = variables.at(i).toObject();
-        table->setItem(i, 0, new QTableWidgetItem(variable.value(QStringLiteral("name")).toString()));
-        table->setItem(i, 1, new QTableWidgetItem(variable.value(QStringLiteral("type")).toString()));
-        table->setItem(i, 2, new QTableWidgetItem(QStringLiteral("…")));
-        table->item(i, 0)->setData(Qt::UserRole, variable.value(QStringLiteral("variableId")).toString());
-        table->item(i, 0)->setData(Qt::UserRole + 1, scope);
-        table->item(i, 0)->setData(Qt::UserRole + 2, variable.value(QStringLiteral("type")).toString());
+    for (int row = 0; row < variables.size(); ++row) {
+        const auto variable = variables.at(row).toObject();
+        const auto id = variable.value("variableId").toString();
+        auto* name = new QTableWidgetItem(variable.value("name").toString());
+        name->setData(Qt::UserRole, id);
+        name->setData(Qt::UserRole + 1, variable.value("isAuto").toBool());
+        table->setItem(row, 0, name);
+        table->setItem(row, 1, new QTableWidgetItem(variable.value("type").toString()));
+        table->setItem(row, 2, new QTableWidgetItem("…"));
+        table->setItem(row, 3, new QTableWidgetItem("…"));
+        QString source = variable.value("temporary").toBool() ? "临时" : "普通";
+        if (variable.value("isAuto").toBool()) {
+            source = QString("自动 · %1 · %2 #%3").arg(variable.value("nodeId").toString(),
+                variable.value("direction") == "input" ? "输入" : "输出").arg(variable.value("slot").toInt());
+        }
+        name->setToolTip(QString("%1 (#%2)\n%3").arg(name->text(), id, source));
+        table->setItem(row, 4, new QTableWidgetItem(source));
+        table->item(row, 4)->setToolTip(source);
+        if (id == previous) table->selectRow(row);
 
-        QJsonObject params = scopeParams(scope);
-        params.insert(QStringLiteral("variableId"), variable.value(QStringLiteral("variableId")).toString());
-        const int row = i;
-        call(QStringLiteral("variable.get"), params, [this, table, row](const QJsonObject& reply) {
-            if (row >= table->rowCount()) {
-                return;
+        auto params = scopeParams(scope);
+        params.insert("variableId", id);
+        call("variable.get", params, [this, table, row, serial = variableSerial_](const QJsonObject& reply) {
+            if (serial != variableSerial_ || busy_ || row >= table->rowCount()) return;
+            const auto result = reply.value("result").toObject();
+            for (int column : {2, 3}) {
+                const auto value = result.value(column == 2 ? "initialValue" : "value");
+                auto* item = table->item(row, column);
+                item->setData(Qt::UserRole, value);
+                const auto text = displayValue(value);
+                item->setText(value.isUndefined() ? "—" : text.isEmpty() ? "\"\"" : text);
+                item->setToolTip(item->text());
             }
-            table->setItem(row, 2, new QTableWidgetItem(displayValue(reply.value(QStringLiteral("result")).toObject().value(QStringLiteral("value")))));
         });
     }
 }
@@ -977,7 +1094,13 @@ QJsonValue MainWindow::parseTypedValue(const QString& type, const QString& text,
 {
     *ok = true;
     if (type == QStringLiteral("Unknown")) {
+        *ok = text.trimmed() == "null" || text.isEmpty();
         return QJsonValue::Null;
+    }
+    if (type == "Array" || type == "Struct" || type == "Enum") {
+        const auto json = QJsonDocument::fromJson(text.toUtf8());
+        *ok = type == "Array" ? json.isArray() : json.isObject();
+        return json.isArray() ? QJsonValue(json.array()) : QJsonValue(json.object());
     }
     if (type == QStringLiteral("Bool")) {
         if (text == QStringLiteral("true") || text == QStringLiteral("1")) {
@@ -1035,7 +1158,8 @@ QString MainWindow::displayValue(const QJsonValue& value) const
     if (value.isString()) {
         return value.toString();
     }
-    return QString::fromUtf8(QJsonDocument(value.toObject()).toJson(QJsonDocument::Compact));
+    const auto json = value.isArray() ? QJsonDocument(value.toArray()) : QJsonDocument(value.toObject());
+    return QString::fromUtf8(json.toJson(QJsonDocument::Compact));
 }
 
 void MainWindow::onTreeChanged()
@@ -1173,16 +1297,12 @@ void MainWindow::createTask()
         return;
     }
     bool ok = false;
-    const QString taskId = QInputDialog::getText(this, QStringLiteral("新建任务"), QStringLiteral("任务 ID"),
-                                                 QLineEdit::Normal, QStringLiteral("inspect"), &ok);
-    if (!ok || taskId.trimmed().isEmpty()) {
-        return;
-    }
-    QJsonObject params;
-    params.insert(QStringLiteral("projectId"), projectId_);
-    params.insert(QStringLiteral("taskId"), taskId.trimmed());
-    call(QStringLiteral("task.create"), params, [this, taskId](const QJsonObject&) {
-        taskId_ = taskId.trimmed();
+    const auto name = QInputDialog::getText(this, "新建任务", "任务名称", QLineEdit::Normal, "inspect", &ok).trimmed();
+    if (!ok || name.isEmpty()) return;
+    QJsonObject params{{"projectId", projectId_}, {"name", name}};
+    call("task.create", params, [this, params](const QJsonObject& reply) {
+        if (params.value("projectId") != projectId_) return;
+        taskId_ = reply.value("result").toObject().value("taskId").toString();
         nodeId_.clear();
         refreshTasks();
     });
@@ -1196,7 +1316,8 @@ void MainWindow::removeTask()
     QJsonObject params;
     params.insert(QStringLiteral("projectId"), projectId_);
     params.insert(QStringLiteral("taskId"), taskId_);
-    call(QStringLiteral("task.remove"), params, [this](const QJsonObject&) {
+    call("task.remove", params, [this, params](const QJsonObject&) {
+        if (params.value("projectId") != projectId_ || params.value("taskId") != taskId_) return;
         taskId_.clear();
         nodeId_.clear();
         refreshTasks();
@@ -1211,11 +1332,9 @@ void MainWindow::toggleTaskSelected()
     QJsonObject getParams;
     getParams.insert(QStringLiteral("projectId"), projectId_);
     getParams.insert(QStringLiteral("taskId"), taskId_);
-    call(QStringLiteral("task.get"), getParams, [this](const QJsonObject& reply) {
-        const bool selected = reply.value(QStringLiteral("result")).toObject().value(QStringLiteral("selected")).toBool();
-        QJsonObject params;
-        params.insert(QStringLiteral("projectId"), projectId_);
-        params.insert(QStringLiteral("taskId"), taskId_);
+    call("task.get", getParams, [this, getParams](const QJsonObject& reply) {
+        const bool selected = reply.value("result").toObject().value("selected").toBool();
+        auto params = getParams;
         params.insert(QStringLiteral("selected"), !selected);
         call(QStringLiteral("task.setSelected"), params, [this](const QJsonObject&) { refreshTasks(); });
     });
@@ -1298,7 +1417,9 @@ void MainWindow::createNodeOfType(const QString& key)
     params.insert(QStringLiteral("nodeId"), nodeId);
     params.insert(QStringLiteral("typeKey"), typeBox->currentText());
     params.insert(QStringLiteral("name"), nameEdit->text());
-    call(QStringLiteral("node.create"), params, [this, nodeId](const QJsonObject&) {
+    call(QStringLiteral("node.create"), params, [this, params, nodeId](const QJsonObject&) {
+        if (params.value("projectId") != projectId_ || params.value("taskId") != taskId_) return;
+        refreshVariables();
         nodeId_ = nodeId;
         refreshNodes();
     });
@@ -1313,7 +1434,9 @@ void MainWindow::removeNode()
     params.insert(QStringLiteral("projectId"), projectId_);
     params.insert(QStringLiteral("taskId"), taskId_);
     params.insert(QStringLiteral("nodeId"), nodeId_);
-    call(QStringLiteral("node.remove"), params, [this](const QJsonObject&) {
+    call(QStringLiteral("node.remove"), params, [this, params](const QJsonObject&) {
+        if (params.value("projectId") != projectId_ || params.value("taskId") != taskId_) return;
+        refreshVariables();
         nodeId_.clear();
         refreshNodes();
     });
@@ -1411,7 +1534,7 @@ void MainWindow::editDefault(bool clear)
     const auto info = bindingTable_->item(bindingTable_->currentRow(), 3)->data(Qt::UserRole).toJsonObject();
     const auto instance = info.value("instanceDefault").toObject();
     if (clear) {
-        call("node.default.clear", params, [this](const QJsonObject&) { refreshBindings(); });
+        call("node.default.clear", params, [this](const QJsonObject&) { refreshVariables(); refreshBindings(); });
         return;
     }
     QDialog dialog(this);
@@ -1444,7 +1567,7 @@ void MainWindow::editDefault(bool clear)
         dialog.accept();
     });
     if (dialog.exec() == QDialog::Accepted)
-        call("node.default.set", params, [this](const QJsonObject&) { refreshBindings(); });
+        call("node.default.set", params, [this](const QJsonObject&) { refreshVariables(); refreshBindings(); });
 }
 
 void MainWindow::bindNode()
@@ -1455,21 +1578,69 @@ void MainWindow::bindNode()
     params.insert("direction", portGroup_->currentData(Qt::UserRole+1).toString());
     params.insert("slot", port.value("slot"));
     const auto types = portTypes(port);
+    const auto binding = bindingTable_->item(bindingTable_->currentRow(), 4)->data(Qt::UserRole + 1).toJsonObject();
     QDialog dialog(this);
     dialog.setWindowTitle("绑定槽位");
     auto* form = new QFormLayout(&dialog);
     auto* scope = new QComboBox;
-    scope->addItems({"工程变量", "任务变量"});
+    scope->addItem("工程变量", "project");
+    scope->addItem("任务变量", "task");
+    auto* upstream = new QComboBox;
+    if (params.value("direction") == "input") {
+        for (const auto& entry : taskNodes_) {
+            const auto node = entry.toObject();
+            const auto id = node.value("nodeId").toString();
+            if (id == nodeId_) break;
+            upstream->addItem(QString("%1 · %2 (%3)").arg(node.value("index").toInt())
+                                  .arg(node.value("name").toString(), id), id);
+        }
+        if (upstream->count()) scope->addItem("上游节点输出", "node");
+    }
     auto* variableId = new QComboBox;
     variableId->setPlaceholderText("没有匹配类型的变量");
     form->addRow("槽位", new QLabel(bindingTable_->item(bindingTable_->currentRow(), 1)->text()));
     form->addRow("作用域", scope);
+    form->addRow("来源节点", upstream);
     form->addRow("变量", variableId);
     auto* buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel);
     form->addRow(buttons);
+    auto updateSelection = [=] {
+        int index = -1;
+        if (scope->currentData().toString() == binding.value("scope").toString()
+            && (scope->currentData() != "node" || upstream->currentData().toString() == binding.value("nodeId").toString()))
+            index = variableId->findData(binding.value("variableId").toString());
+        if (index < 0 && variableId->count()) index = 0;
+        variableId->setCurrentIndex(index);
+        buttons->button(QDialogButtonBox::Ok)->setEnabled(variableId->currentIndex() >= 0);
+    };
     auto fillVariables = [=] {
+        const bool nodeScope = scope->currentData() == "node";
+        form->setRowVisible(upstream, nodeScope);
         variableId->clear();
-        auto* table = scope->currentIndex() == 0 ? projectVarTable_ : taskVarTable_;
+        variableId->setPlaceholderText("没有匹配类型的变量");
+        if (nodeScope) {
+            updateSelection();
+            const auto sourceId = upstream->currentData().toString();
+            QJsonObject query{{"projectId", params.value("projectId")}, {"taskId", params.value("taskId")},
+                              {"scope", "node"}, {"nodeId", sourceId}};
+            variableId->setPlaceholderText("正在读取公开输出…");
+            call("variable.list", query, [=, guard = QPointer<QComboBox>(upstream)](const QJsonObject& reply) {
+                if (!guard || scope->currentData() != "node" || upstream->currentData() != sourceId) return;
+                variableId->clear();
+                variableId->setPlaceholderText("没有匹配类型的输出");
+                for (const auto& entry : reply.value("result").toObject().value("variables").toArray()) {
+                    const auto output = entry.toObject();
+                    const auto type = output.value("type").toString();
+                    if (output.value("direction") != "output" || output.value("nodeId") != sourceId
+                        || (!types.isEmpty() && !types.contains(type))) continue;
+                    const auto id = output.value("variableId").toString();
+                    variableId->addItem(QString("%1 · %2 (#%3)").arg(outputLabel(output), type, id), id);
+                }
+                updateSelection();
+            });
+            return;
+        }
+        auto* table = scope->currentData() == "project" ? projectVarTable_ : taskVarTable_;
         for (int i = 0; i < table->rowCount(); ++i) {
             auto* item = table->item(i, 0);
             const auto id = item->data(Qt::UserRole).toString();
@@ -1477,21 +1648,31 @@ void MainWindow::bindNode()
             if (!types.isEmpty() && !types.contains(type)) continue;
             variableId->addItem(QString("%1 · %2 (#%3)").arg(item->text(), type, id), id);
         }
-        variableId->setCurrentIndex(variableId->count() ? 0 : -1);
-        buttons->button(QDialogButtonBox::Ok)->setEnabled(variableId->currentIndex() >= 0);
+        updateSelection();
     };
-    connect(scope, &QComboBox::currentIndexChanged, &dialog, fillVariables);
+    const int boundScope = scope->findData(binding.value("scope").toString());
+    if (boundScope >= 0) {
+        scope->setCurrentIndex(boundScope);
+        const int source = upstream->findData(binding.value("nodeId").toString());
+        if (source >= 0) upstream->setCurrentIndex(source);
+    }
     fillVariables();
-    if (!variableId->count() && taskVarTable_->rowCount()) scope->setCurrentIndex(1);
+    connect(scope, &QComboBox::currentIndexChanged, &dialog, fillVariables);
+    connect(upstream, &QComboBox::currentIndexChanged, &dialog, fillVariables);
+    if (boundScope < 0 && !variableId->count()) {
+        scope->setCurrentIndex(1);
+        if (!variableId->count() && upstream->count()) scope->setCurrentIndex(2);
+    }
     connect(buttons, &QDialogButtonBox::accepted, &dialog, &QDialog::accept);
     connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
     connect(&client_, &ProtocolClient::disconnected, &dialog, &QDialog::reject);
-    if (dialog.exec() != QDialog::Accepted || variableId->currentIndex() < 0) return;
-    QJsonObject variable{{"scope", scope->currentIndex() ? "task" : "project"},
+    if (dialog.exec() != QDialog::Accepted || variableId->currentIndex() < 0 || selectedPort() != port) return;
+    QJsonObject variable{{"scope", scope->currentData().toString()},
                          {"variableId", variableId->currentData().toString()}};
-    if (scope->currentIndex()) variable.insert("taskId", params.value("taskId"));
+    if (scope->currentData() != "project") variable.insert("taskId", params.value("taskId"));
+    if (scope->currentData() == "node") variable.insert("nodeId", upstream->currentData().toString());
     params.insert("variable", variable);
-    call("node.bind", params, [this](const QJsonObject&) { refreshBindings(); });
+    call("node.bind", params, [this](const QJsonObject&) { refreshVariables(); refreshBindings(); });
 }
 
 void MainWindow::unbindNode()
@@ -1501,7 +1682,7 @@ void MainWindow::unbindNode()
     auto params = portNode_;
     params.insert("direction", portGroup_->currentData(Qt::UserRole+1).toString());
     params.insert("slot", port.value("slot"));
-    call("node.unbind", params, [this](const QJsonObject&) { refreshBindings(); });
+    call("node.unbind", params, [this](const QJsonObject&) { refreshVariables(); refreshBindings(); });
 }
 
 void MainWindow::createVariable(const QString& scope)
@@ -1516,12 +1697,22 @@ void MainWindow::createVariable(const QString& scope)
     auto* nameEdit = new QLineEdit;
     auto* typeBox = new QComboBox;
     typeBox->addItems({"Bool", "Int32", "Double", "String", "Int64", "UInt64", "Int8", "UInt8",
-                       "Int16", "UInt16", "UInt32", "Float"});
+                       "Int16", "UInt16", "UInt32", "Float", "Char", "Array", "Struct", "Enum", "Unknown"});
+    auto* initialEdit = new QLineEdit;
+    initialEdit->setPlaceholderText("留空使用类型默认值");
+    auto* separate = new QCheckBox("单独设置当前值");
     auto* valueEdit = new QLineEdit;
+    valueEdit->setEnabled(false);
+    connect(separate, &QCheckBox::toggled, valueEdit, &QWidget::setEnabled);
+    connect(separate, &QCheckBox::toggled, &dialog, [initialEdit](bool enabled) {
+        initialEdit->setPlaceholderText(enabled ? "请填写初始值" : "留空使用类型默认值");
+    });
     auto* temporary = new QCheckBox(QStringLiteral("临时变量"));
     form->addRow(QStringLiteral("名称"), nameEdit);
     form->addRow(QStringLiteral("类型"), typeBox);
-    form->addRow(QStringLiteral("值"), valueEdit);
+    form->addRow("初始值", initialEdit);
+    form->addRow(separate);
+    form->addRow("当前值", valueEdit);
     form->addRow(temporary);
     auto* buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel);
     form->addRow(buttons);
@@ -1530,68 +1721,64 @@ void MainWindow::createVariable(const QString& scope)
     if (dialog.exec() != QDialog::Accepted || nameEdit->text().trimmed().isEmpty()) {
         return;
     }
-    bool ok = false;
-    const QJsonValue value = parseTypedValue(typeBox->currentText(), valueEdit->text(), &ok);
-    if (!ok) {
-        QMessageBox::warning(this, QStringLiteral("值无效"), QStringLiteral("请按所选类型填写变量值。"));
-        return;
+    auto params = scopeParams(scope);
+    const auto type = typeBox->currentText();
+    params.insert("name", nameEdit->text().trimmed());
+    params.insert("type", type);
+    params.insert("temporary", temporary->isChecked());
+    if (!initialEdit->text().isEmpty() || separate->isChecked()) {
+        bool ok = false;
+        const auto initial = parseTypedValue(type, initialEdit->text(), &ok);
+        if (!ok) {
+            QMessageBox::warning(this, "初始值无效", "请按所选类型填写初始值。单独设置当前值时也需填写初始值。");
+            return;
+        }
+        params.insert("initialValue", initial);
+        if (separate->isChecked()) {
+            const auto current = parseTypedValue(type, valueEdit->text(), &ok);
+            if (!ok) {
+                QMessageBox::warning(this, "当前值无效", "请按所选类型填写当前值。");
+                return;
+            }
+            params.insert("value", current);
+        }
     }
-    QJsonObject params = scopeParams(scope);
-    params.insert(QStringLiteral("name"), nameEdit->text().trimmed());
-    params.insert(QStringLiteral("type"), typeBox->currentText());
-    params.insert(QStringLiteral("temporary"), temporary->isChecked());
-    params.insert(QStringLiteral("value"), value);
-    call(QStringLiteral("variable.create"), params, [this](const QJsonObject&) { refreshVariables(); });
+    call("variable.create", params, [this](const QJsonObject&) { refreshVariables(); });
 }
 
-void MainWindow::editVariable()
+void MainWindow::changeVariable(const QString& command)
 {
-    QTableWidget* table = projectVarTable_->hasFocus() || projectVarTable_->currentRow() >= 0 ? projectVarTable_
-                                                                                             : taskVarTable_;
-    if (taskVarTable_->hasFocus() || (taskVarTable_->currentRow() >= 0 && projectVarTable_->currentRow() < 0)) {
-        table = taskVarTable_;
-    }
-    const int row = table->currentRow();
-    if (row < 0) {
+    auto* table = projectVarTable_->selectedItems().isEmpty() ? taskVarTable_ : projectVarTable_;
+    if (busy_ || table->selectedItems().isEmpty()) {
+        statusBar()->showMessage("请先选择变量", 3000);
         return;
     }
-    const QString variableId = table->item(row, 0)->data(Qt::UserRole).toString();
-    const QString scope = table->item(row, 0)->data(Qt::UserRole + 1).toString();
-    const QString type = table->item(row, 0)->data(Qt::UserRole + 2).toString();
-    bool ok = false;
-    const QString text = QInputDialog::getText(this, QStringLiteral("修改变量"), QStringLiteral("新值"),
-                                               QLineEdit::Normal, table->item(row, 2)->text(), &ok);
-    if (!ok) {
+    const int row = table->selectedItems().first()->row();
+    auto* name = table->item(row, 0);
+    auto params = scopeParams(table == projectVarTable_ ? "project" : "task");
+    if (table->property("scope").toJsonObject() != params) return;
+    params.insert("variableId", name->data(Qt::UserRole).toString());
+    if (command == "variable.remove" && name->data(Qt::UserRole + 1).toBool()) {
+        statusBar()->showMessage("自动变量由所属节点管理，不能单独删除。", 4000);
         return;
     }
-    const QJsonValue value = parseTypedValue(type, text, &ok);
-    if (!ok) {
-        QMessageBox::warning(this, QStringLiteral("值无效"), QStringLiteral("请按变量类型填写新值。"));
-        return;
+    if (command == "variable.setInitialValue" || command == "variable.setValue") {
+        const bool initial = command == "variable.setInitialValue";
+        const auto raw = table->item(row, initial ? 2 : 3)->data(Qt::UserRole);
+        if (!raw.isValid()) return;
+        const auto type = table->item(row, 1)->text();
+        bool ok = false;
+        const auto text = QInputDialog::getText(this, initial ? "修改初始值" : "修改当前值",
+            name->text() + " · " + type, QLineEdit::Normal, displayValue(raw.toJsonValue()), &ok);
+        if (!ok) return;
+        const auto value = parseTypedValue(type, text, &ok);
+        if (!ok) {
+            QMessageBox::warning(this, "值无效", "请按变量类型填写新值。");
+            return;
+        }
+        params.insert("value", value);
     }
-    QJsonObject params = scopeParams(scope);
-    params.insert(QStringLiteral("variableId"), variableId);
-    params.insert(QStringLiteral("value"), value);
-    call(QStringLiteral("variable.setValue"), params, [this](const QJsonObject&) {
-        refreshVariables();
-        refreshBindings();
-    });
-}
-
-void MainWindow::removeVariable()
-{
-    QTableWidget* table = taskVarTable_->currentRow() >= 0 && projectVarTable_->currentRow() < 0 ? taskVarTable_
-                                                                                                  : projectVarTable_;
-    if (taskVarTable_->hasFocus()) {
-        table = taskVarTable_;
-    }
-    const int row = table->currentRow();
-    if (row < 0) {
-        return;
-    }
-    QJsonObject params = scopeParams(table->item(row, 0)->data(Qt::UserRole + 1).toString());
-    params.insert(QStringLiteral("variableId"), table->item(row, 0)->data(Qt::UserRole).toString());
-    call(QStringLiteral("variable.remove"), params, [this](const QJsonObject&) {
+    call(command, params, [this](const QJsonObject&) {
         refreshVariables();
         refreshBindings();
     });
