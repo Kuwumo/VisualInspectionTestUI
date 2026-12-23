@@ -7,6 +7,7 @@
 #include <QDialogButtonBox>
 #include <QFormLayout>
 #include <QGroupBox>
+#include <QHash>
 #include <QHBoxLayout>
 #include <QHeaderView>
 #include <QInputDialog>
@@ -570,13 +571,28 @@ void MainWindow::refreshProjects()
         projectId_ = result.value(QStringLiteral("currentProjectId")).toString();
         tree_->clear();
         const QJsonArray projects = result.value(QStringLiteral("projects")).toArray();
+        QHash<QString, int> nameCounts;
+        for (const QJsonValue& value : projects) {
+            ++nameCounts[value.toObject().value(QStringLiteral("name")).toString()];
+        }
         QTreeWidgetItem* currentItem = nullptr;
         for (const QJsonValue& value : projects) {
             const QJsonObject project = value.toObject();
-            auto* item = new QTreeWidgetItem(tree_, {project.value(QStringLiteral("name")).toString()});
+            const QString name = project.value(QStringLiteral("name")).toString();
+            const QString id = project.value(QStringLiteral("projectId")).toString();
+            const QString path = project.value(QStringLiteral("path")).toString();
+            QString label = name;
+            if (nameCounts.value(name) > 1) {
+                // Put the session ID first so even clipped rows are distinguishable.
+                label = QStringLiteral("#%1 · %2 · %3").arg(id, name,
+                    path.isEmpty() ? QStringLiteral("未保存") : path);
+            }
+            auto* item = new QTreeWidgetItem(tree_, {label});
+            item->setToolTip(0, QStringLiteral("%1\n编号：%2\n路径：%3").arg(name, id,
+                path.isEmpty() ? QStringLiteral("未保存") : path));
             item->setData(0, Qt::UserRole, QStringLiteral("project"));
-            item->setData(0, Qt::UserRole + 1, project.value(QStringLiteral("projectId")).toString());
-            if (project.value(QStringLiteral("projectId")).toString() == projectId_) {
+            item->setData(0, Qt::UserRole + 1, id);
+            if (id == projectId_) {
                 currentItem = item;
             }
         }
@@ -1251,7 +1267,7 @@ void MainWindow::saveProject()
         params.insert(QStringLiteral("projectId"), projectId_);
         params.insert(QStringLiteral("path"), path.trimmed());
         params.insert(QStringLiteral("overwrite"), false);
-        call(QStringLiteral("project.saveAs"), params, [this](const QJsonObject&) { refreshCurrentProject(); });
+        call(QStringLiteral("project.saveAs"), params, [this](const QJsonObject&) { refreshAll(); });
         return;
     }
     QJsonObject params;
